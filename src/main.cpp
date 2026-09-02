@@ -1,6 +1,9 @@
 #include <Arduino.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
 #include <NimBLEDevice.h>
 #include <WiFi.h>
+#include <Wire.h>
 #include <cstdlib>
 #include <esp_bt.h>
 #include <esp_wifi.h>
@@ -8,6 +11,12 @@
 constexpr uint8_t BUTTON_START_STOP = 25;  // Former D5 button
 constexpr uint8_t BUTTON_SPEED_DOWN = 26;  // Former D4 button
 constexpr uint8_t BUTTON_SPEED_UP = 27;    // Former D6 button
+
+constexpr uint8_t OLED_SDA = 21;
+constexpr uint8_t OLED_SCL = 22;
+constexpr uint8_t OLED_ADDRESS = 0x3C;
+constexpr uint8_t SCREEN_WIDTH = 128;
+constexpr uint8_t SCREEN_HEIGHT = 64;
 
 constexpr char WALKINGPAD_ADDRESS[] = "04:57:91:B0:F1:71";
 constexpr char WALKINGPAD_SERVICE[] = "0000fe00-0000-1000-8000-00805f9b34fb";
@@ -24,6 +33,10 @@ constexpr uint32_t BUTTON_DEBOUNCE_MS = 40;
 constexpr uint32_t MIN_COMMAND_INTERVAL_MS = 690;
 constexpr uint32_t STATUS_INTERVAL_MS = 750;
 constexpr uint32_t RECONNECT_INTERVAL_MS = 5000;
+constexpr uint32_t REQUESTED_SPEED_DISPLAY_MS = 1500;
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+bool displayAvailable = false;
 
 NimBLEClient *walkingPadClient = nullptr;
 NimBLERemoteCharacteristic *notifyCharacteristic = nullptr;
@@ -37,10 +50,13 @@ volatile uint32_t stepCount = 0;
 volatile uint8_t beltState = 0;
 volatile uint8_t manualMode = 0;
 volatile bool statusPending = false;
+volatile bool displayDirty = true;
 
 uint32_t lastCommandAt = 0;
 uint32_t lastStatusRequestAt = 0;
 uint32_t lastConnectionAttemptAt = 0;
+uint32_t lastDisplayAt = 0;
+uint32_t requestedSpeedDisplayUntil = 0;
 
 constexpr size_t SERIAL_COMMAND_BUFFER_SIZE = 40;
 char serialCommandBuffer[SERIAL_COMMAND_BUFFER_SIZE];
@@ -147,6 +163,7 @@ void onWalkingPadNotification(NimBLERemoteCharacteristic *, uint8_t *data, size_
   beltRunning = speed > 0;
   stepCount = readThreeByteInteger(data + 11);
   statusPending = true;
+  displayDirty = true;
 }
 
 bool sendCommand(uint8_t *command, size_t length) {
@@ -277,6 +294,8 @@ void adjustSpeed(int16_t delta) {
   speed = constrain(speed + delta, MIN_SPEED_UNITS, MAX_SPEED_UNITS);
   if (changeSpeed(static_cast<uint8_t>(speed))) {
     requestedSpeedUnits = static_cast<uint8_t>(speed);
+    requestedSpeedDisplayUntil = millis() + REQUESTED_SPEED_DISPLAY_MS;
+    displayDirty = true;
     Serial.printf("Requested speed: %.2f m/s\n", speed / 36.0f);
   }
 }
@@ -290,6 +309,7 @@ void setSpeedMetersPerSecond(float speedMetersPerSecond) {
   if (speedMetersPerSecond == 0.0f) {
     if (changeSpeed(0)) {
       beltRunning = false;
+      displayDirty = true;
       Serial.println("Belt stopped");
     }
     return;
@@ -299,6 +319,8 @@ void setSpeedMetersPerSecond(float speedMetersPerSecond) {
       static_cast<int16_t>(speedMetersPerSecond * 36.0f + 0.5f), MIN_SPEED_UNITS, MAX_SPEED_UNITS);
   if (changeSpeed(static_cast<uint8_t>(protocolSpeed))) {
     requestedSpeedUnits = static_cast<uint8_t>(protocolSpeed);
+    requestedSpeedDisplayUntil = millis() + REQUESTED_SPEED_DISPLAY_MS;
+    displayDirty = true;
     Serial.printf("Requested speed: %.2f m/s\n", protocolSpeed / 36.0f);
   }
 }
@@ -325,6 +347,7 @@ bool startWalkingPad() {
   }
 
   beltRunning = true;
+  displayDirty = true;
   Serial.println("Belt started");
   return true;
 }
@@ -341,6 +364,7 @@ bool stopWalkingPad() {
   }
 
   beltRunning = false;
+  displayDirty = true;
   Serial.println("Belt stopped");
   return true;
 }
@@ -454,6 +478,42 @@ void handleSerialInput() {
   }
 }
 
+void updateDisplay() {
+  if (!displayAvailable) {
+    return;
+  }
+
+  const uint32_t now = millis();
+  if (!displayDirty && now - lastDisplayAt < 500) {
+    return;
+  }
+
+  const bool connected = padConnected;
+  const bool running = beltRunning;
+  const uint8_t actualSpeed = currentSpeedUnits;
+  const uint8_t selectedSpeed = now < requestedSpeedDisplayUntil ? requestedSpeedUnits : actualSpeed;
+  const uint32_t steps = stepCount;
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.print(connected ? "KS-BLC2 BLE" : "BLE reconnecting");
+  display.setCursor(0, 12);
+  display.print("Steps: ");
+  display.print(steps);
+  display.setCursor(0, 22);
+  display.print(running ? "RUNNING" : "STOPPED");
+  display.setTextSize(2);
+  display.setCursor(0, 38);
+  display.print(selectedSpeed / 36.0f, 2);
+  display.print("m/s");
+  display.display();
+
+  lastDisplayAt = now;
+  displayDirty = false;
+}
+
 void setup() {
   Serial.begin(115200);
 
@@ -462,6 +522,22 @@ void setup() {
   startStopButton.begin();
   speedDownButton.begin();
   speedUpButton.begin();
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  displayAvailable = display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDRESS);
+  if (!displayAvailable) {
+    Serial.println("OLED not found");
+  }
+
+  if (displayAvailable) {
+    display.clearDisplay();
+    display.setTextColor(SSD1306_WHITE);
+    display.setTextSize(1);
+    display.setCursor(0, 0);
+    display.println("WalkingPad control");
+    display.println("Starting BLE...");
+    display.display();
+  }
 
   NimBLEDevice::init("WalkingPad control");
   NimBLEDevice::setPower(3);
@@ -504,5 +580,7 @@ void loop() {
       }
     }
   }
+
+  updateDisplay();
   delay(5);
 }
