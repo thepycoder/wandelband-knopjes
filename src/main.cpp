@@ -26,8 +26,8 @@ constexpr char WALKINGPAD_COMMAND[] = "0000fe02-0000-1000-8000-00805f9b34fb";
 constexpr uint8_t MODE_MANUAL = 1;
 constexpr uint8_t MIN_SPEED_UNITS = 5;       // 0.5 km/h, the pad's minimum
 constexpr uint8_t MAX_SPEED_UNITS = 60;      // 6.0 km/h, the pad's maximum
-constexpr uint8_t DEFAULT_SPEED_UNITS = 18;  // 0.5 m/s = 1.8 km/h
-constexpr uint8_t SPEED_STEP_UNITS = 18;     // 0.5 m/s = 1.8 km/h
+constexpr uint8_t DEFAULT_SPEED_UNITS = 20;  // 2.0 km/h
+constexpr uint8_t SPEED_STEP_UNITS = 5;      // 0.5 km/h
 
 constexpr uint32_t BUTTON_DEBOUNCE_MS = 40;
 constexpr uint32_t MIN_COMMAND_INTERVAL_MS = 690;
@@ -46,6 +46,7 @@ volatile bool padConnected = false;
 volatile bool beltRunning = false;
 volatile uint8_t currentSpeedUnits = 0;
 volatile uint8_t requestedSpeedUnits = DEFAULT_SPEED_UNITS;
+volatile bool speedSetByController = false;
 volatile uint32_t stepCount = 0;
 volatile uint8_t beltState = 0;
 volatile uint8_t manualMode = 0;
@@ -71,6 +72,7 @@ class Button {
     pinMode(pin, INPUT_PULLUP);
     stableState = digitalRead(pin);
     lastReading = stableState;
+    pressArmed = stableState == HIGH;
     lastChangeAt = millis();
   }
 
@@ -85,7 +87,12 @@ class Button {
 
     if (reading != stableState && now - lastChangeAt >= BUTTON_DEBOUNCE_MS) {
       stableState = reading;
-      return stableState == LOW;
+      if (stableState == HIGH) {
+        pressArmed = true;
+      } else if (pressArmed) {
+        pressArmed = false;
+        return true;
+      }
     }
 
     return false;
@@ -95,6 +102,7 @@ class Button {
   const uint8_t pin;
   bool lastReading = HIGH;
   bool stableState = HIGH;
+  bool pressArmed = true;
   uint32_t lastChangeAt = 0;
 };
 
@@ -108,6 +116,7 @@ class WalkingPadClientCallbacks : public NimBLEClientCallbacks {
     padConnected = false;
     notifyCharacteristic = nullptr;
     commandCharacteristic = nullptr;
+    displayDirty = true;
     Serial.printf("WalkingPad disconnected (reason %d)\n", reason);
   }
 };
@@ -150,14 +159,10 @@ void onWalkingPadNotification(NimBLERemoteCharacteristic *, uint8_t *data, size_
   }
 
   const uint8_t speed = data[3];
-  const uint8_t appSpeed = data[14];
-
   currentSpeedUnits = speed;
   beltState = data[2];
   manualMode = data[4];
-  if (appSpeed > 0) {
-    requestedSpeedUnits = appSpeed;
-  } else if (speed > 0 && requestedSpeedUnits == 0) {
+  if (!speedSetByController && speed > 0) {
     requestedSpeedUnits = speed;
   }
   beltRunning = speed > 0;
@@ -245,6 +250,7 @@ bool connectToWalkingPad() {
     walkingPadClient->setConnectTimeout(10000);
   }
 
+  speedSetByController = false;
   Serial.println("Connecting to WalkingPad...");
   if (!walkingPadClient->connect(walkingPad, true, false, true)) {
     Serial.println("WalkingPad connection failed");
@@ -294,19 +300,20 @@ void adjustSpeed(int16_t delta) {
   speed = constrain(speed + delta, MIN_SPEED_UNITS, MAX_SPEED_UNITS);
   if (changeSpeed(static_cast<uint8_t>(speed))) {
     requestedSpeedUnits = static_cast<uint8_t>(speed);
+    speedSetByController = true;
     requestedSpeedDisplayUntil = millis() + REQUESTED_SPEED_DISPLAY_MS;
     displayDirty = true;
-    Serial.printf("Requested speed: %.2f m/s\n", speed / 36.0f);
+    Serial.printf("Requested speed: %.1f km/h\n", speed / 10.0f);
   }
 }
 
-void setSpeedMetersPerSecond(float speedMetersPerSecond) {
+void setSpeedKilometersPerHour(float speedKilometersPerHour) {
   if (!padConnected) {
     Serial.println("WalkingPad is not connected");
     return;
   }
 
-  if (speedMetersPerSecond == 0.0f) {
+  if (speedKilometersPerHour == 0.0f) {
     if (changeSpeed(0)) {
       beltRunning = false;
       displayDirty = true;
@@ -316,12 +323,13 @@ void setSpeedMetersPerSecond(float speedMetersPerSecond) {
   }
 
   const int16_t protocolSpeed = constrain(
-      static_cast<int16_t>(speedMetersPerSecond * 36.0f + 0.5f), MIN_SPEED_UNITS, MAX_SPEED_UNITS);
+      static_cast<int16_t>(speedKilometersPerHour * 10.0f + 0.5f), MIN_SPEED_UNITS, MAX_SPEED_UNITS);
   if (changeSpeed(static_cast<uint8_t>(protocolSpeed))) {
     requestedSpeedUnits = static_cast<uint8_t>(protocolSpeed);
+    speedSetByController = true;
     requestedSpeedDisplayUntil = millis() + REQUESTED_SPEED_DISPLAY_MS;
     displayDirty = true;
-    Serial.printf("Requested speed: %.2f m/s\n", protocolSpeed / 36.0f);
+    Serial.printf("Requested speed: %.1f km/h\n", protocolSpeed / 10.0f);
   }
 }
 
@@ -381,9 +389,9 @@ void printCurrentStatus() {
   const uint8_t speed = currentSpeedUnits;
   const uint8_t selectedSpeed = requestedSpeedUnits;
   const uint32_t steps = stepCount;
-  Serial.printf("Status: belt=%s, speed=%.2f m/s (%.1f km/h), target=%.2f m/s, steps=%lu, state=%u, mode=%s\n",
-                beltRunning ? "running" : "stopped", speed / 36.0f, speed / 10.0f,
-                selectedSpeed / 36.0f, static_cast<unsigned long>(steps), beltState,
+  Serial.printf("Status: belt=%s, speed=%.1f km/h, target=%.1f km/h, steps=%lu, state=%u, mode=%s\n",
+                beltRunning ? "running" : "stopped", speed / 10.0f,
+                selectedSpeed / 10.0f, static_cast<unsigned long>(steps), beltState,
                 manualMode ? "manual" : "automatic");
 }
 
@@ -401,9 +409,9 @@ void printSerialHelp() {
   Serial.println("  start          start the belt");
   Serial.println("  stop           stop the belt");
   Serial.println("  toggle         start or stop the belt");
-  Serial.println("  speed <m/s>    set speed, e.g. speed 0.50");
-  Serial.println("  speed +        increase by 0.5 m/s");
-  Serial.println("  speed -        decrease by 0.5 m/s");
+  Serial.println("  speed <km/h>   set speed, e.g. speed 2.0");
+  Serial.println("  speed +        increase by 0.5 km/h");
+  Serial.println("  speed -        decrease by 0.5 km/h");
   Serial.println("  status         print the latest status");
   Serial.println("  help           print this help");
 }
@@ -436,15 +444,15 @@ void processSerialCommand(char *commandText) {
     value.trim();
     const char *valueText = value.c_str();
     char *end = nullptr;
-    const float speedMetersPerSecond = strtof(valueText, &end);
+    const float speedKilometersPerHour = strtof(valueText, &end);
     while (*end == ' ' || *end == '\t') {
       ++end;
     }
 
-    if (end == valueText || *end != '\0' || speedMetersPerSecond < 0.0f) {
-      Serial.println("Invalid speed; use e.g. speed 0.50");
+    if (end == valueText || *end != '\0' || speedKilometersPerHour < 0.0f) {
+      Serial.println("Invalid speed; use e.g. speed 2.0");
     } else {
-      setSpeedMetersPerSecond(speedMetersPerSecond);
+      setSpeedKilometersPerHour(speedKilometersPerHour);
     }
   } else {
     Serial.println("Unknown command; type help");
@@ -488,26 +496,36 @@ void updateDisplay() {
     return;
   }
 
-  const bool connected = padConnected;
-  const bool running = beltRunning;
-  const uint8_t actualSpeed = currentSpeedUnits;
-  const uint8_t selectedSpeed = now < requestedSpeedDisplayUntil ? requestedSpeedUnits : actualSpeed;
-  const uint32_t steps = stepCount;
-
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
-  display.setTextSize(1);
-  display.setCursor(0, 0);
-  display.print(connected ? "KS-BLC2 BLE" : "BLE reconnecting");
-  display.setCursor(0, 12);
-  display.print("Steps: ");
-  display.print(steps);
-  display.setCursor(0, 22);
-  display.print(running ? "RUNNING" : "STOPPED");
-  display.setTextSize(2);
-  display.setCursor(0, 38);
-  display.print(selectedSpeed / 36.0f, 2);
-  display.print("m/s");
+
+  if (now < requestedSpeedDisplayUntil) {
+    const String speedText = String(requestedSpeedUnits / 10.0f, 1);
+    const int16_t speedWidth = static_cast<int16_t>(speedText.length()) * 24;
+    display.setTextSize(4);
+    display.setCursor((SCREEN_WIDTH - speedWidth) / 2, 0);
+    display.print(speedText);
+    display.setTextSize(2);
+    display.setCursor((SCREEN_WIDTH - 48) / 2, 48);
+    display.print("km/h");
+  } else {
+    const uint32_t shownSteps = stepCount > 99999 ? 99999 : stepCount;
+    const String stepsText = String(shownSteps);
+    const int16_t stepsWidth = static_cast<int16_t>(stepsText.length()) * 24;
+    display.setTextSize(4);
+    display.setCursor((SCREEN_WIDTH - stepsWidth) / 2, 0);
+    display.print(stepsText);
+
+    const String speedText = String(currentSpeedUnits / 10.0f, 1) + " km/h";
+    const int16_t speedWidth = static_cast<int16_t>(speedText.length()) * 12;
+    int16_t speedX = (SCREEN_WIDTH - speedWidth) / 2;
+    if (speedX < 0) {
+      speedX = 0;
+    }
+    display.setTextSize(2);
+    display.setCursor(speedX, 48);
+    display.print(speedText);
+  }
   display.display();
 
   lastDisplayAt = now;
@@ -529,16 +547,6 @@ void setup() {
     Serial.println("OLED not found");
   }
 
-  if (displayAvailable) {
-    display.clearDisplay();
-    display.setTextColor(SSD1306_WHITE);
-    display.setTextSize(1);
-    display.setCursor(0, 0);
-    display.println("WalkingPad control");
-    display.println("Starting BLE...");
-    display.display();
-  }
-
   NimBLEDevice::init("WalkingPad control");
   NimBLEDevice::setPower(3);
   lastConnectionAttemptAt = millis() - RECONNECT_INTERVAL_MS;
@@ -555,6 +563,8 @@ void loop() {
       padConnected = false;
       notifyCharacteristic = nullptr;
       commandCharacteristic = nullptr;
+      speedSetByController = false;
+      displayDirty = true;
     }
 
     if (now - lastConnectionAttemptAt >= RECONNECT_INTERVAL_MS) {
