@@ -1,0 +1,138 @@
+esphome:
+  name: wandelband-knopjes
+  friendly_name: Wandelband Knopjes
+  min_version: 2026.11.0
+  includes:
+    - walkingpad_controller.h
+  on_boot:
+    priority: 600
+    then:
+      - lambda: walkingpad.setup(id(pad), id(pad_steps));
+  on_loop:
+    then:
+      - lambda: |-
+          if (id(start_stop).has_state() && id(speed_down).has_state() && id(speed_up).has_state()) {
+            walkingpad.update_buttons(id(start_stop).state, id(speed_down).state, id(speed_up).state);
+          }
+          walkingpad.tick();
+          if (walkingpad.display_changed()) id(pad_display).update();
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  reboot_timeout: 0s
+  ap:
+    ssid: Wandelband Setup
+    password: !secret walkingpad_setup_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret walkingpad_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+    interval: 100ms
+    window: 50ms
+
+ble_client:
+  - id: pad
+    mac_address: "04:57:91:B0:F1:71"
+
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  frequency: 400kHz
+
+font:
+  - file: DejaVuSansMono-subset.ttf
+    id: large_digits
+    size: 36
+    glyphs: "0123456789."
+  - file: DejaVuSansMono-subset.ttf
+    id: speed_label
+    size: 16
+    glyphs: "0123456789. km/h"
+
+display:
+  - platform: ssd1306_i2c
+    id: pad_display
+    model: SSD1306 128x64
+    address: 0x3C
+    update_interval: never
+    lambda: |-
+      if (walkingpad.show_selected_speed()) {
+        it.printf(64, 0, id(large_digits), TextAlign::TOP_CENTER, "%.1f",
+                  walkingpad.selected_speed());
+        it.print(64, 47, id(speed_label), TextAlign::TOP_CENTER, "km/h");
+      } else {
+        it.printf(64, 0, id(large_digits), TextAlign::TOP_CENTER, "%u",
+                  walkingpad.display_steps());
+        it.printf(64, 47, id(speed_label), TextAlign::TOP_CENTER, "%.1f km/h",
+                  walkingpad.actual_speed());
+      }
+
+sensor:
+  - platform: template
+    id: pad_steps
+    name: Steps Counter
+    update_interval: never
+    state_class: total_increasing
+    unit_of_measurement: steps
+    accuracy_decimals: 0
+    icon: mdi:walk
+
+time:
+  - platform: homeassistant
+    timezone: Europe/Brussels
+    on_time_sync:
+      then:
+        - lambda: walkingpad.update_day(id(walkingpad_time).now());
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: 0
+        then:
+          - lambda: walkingpad.update_day(id(walkingpad_time).now());
+    id: walkingpad_time
+
+binary_sensor:
+  - platform: gpio
+    id: start_stop
+    use_interrupt: false
+    pin:
+      number: GPIO25
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on_off: 15ms
+  - platform: gpio
+    id: speed_down
+    use_interrupt: false
+    pin:
+      number: GPIO26
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on_off: 15ms
+  - platform: gpio
+    id: speed_up
+    use_interrupt: false
+    pin:
+      number: GPIO27
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on_off: 15ms
